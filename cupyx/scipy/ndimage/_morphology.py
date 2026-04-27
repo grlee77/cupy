@@ -18,7 +18,7 @@ from cupyx.scipy.ndimage import _filters
 @cupy.memoize(for_each_device=True)
 def _get_binary_erosion_kernel(
     w_shape, int_type, offsets, center_is_true, border_value, invert, masked,
-    all_weights_nonzero
+    all_weights_nonzero, track_changes=False,
 ):
     if invert:
         border_value = int(not border_value)
@@ -28,6 +28,23 @@ def _get_binary_erosion_kernel(
         border_value = int(border_value)
         true_val = 1
         false_val = 0
+
+    def _store_and_return(value, escape_braces=False):
+        if track_changes:
+            code = f"""
+                Y _out = cast<Y>({value});
+                if (_out != cast<Y>(_in)) {{
+                    atomicExch(&changed[0], 1);
+                }}
+                y = _out;
+                return;"""
+        else:
+            code = f"""
+                y = cast<Y>({value});
+                return;"""
+        if escape_braces:
+            code = code.replace('{', '{{').replace('}', '}}')
+        return code
 
     if masked:
         pre = f"""
@@ -54,14 +71,12 @@ def _get_binary_erosion_kernel(
     found = f"""
         if ({{cond}}) {{{{
             if (!{border_value}) {{{{
-                y = cast<Y>({false_val});
-                return;
+                {_store_and_return(str(false_val), escape_braces=True)}
             }}}}
         }}}} else {{{{
             bool nn = {{value}} ? {true_val} : {false_val};
             if (!nn) {{{{
-                y = cast<Y>({false_val});
-                return;
+                {_store_and_return(str(false_val), escape_braces=True)}
             }}}}
         }}}}"""
 
@@ -70,15 +85,21 @@ def _get_binary_erosion_kernel(
         name += '_invert'
     has_weights = not all_weights_nonzero
 
+    post = ''
+    if track_changes:
+        post = """
+            if (y != cast<Y>(_in)) {
+                atomicExch(&changed[0], 1);
+            }"""
     modes = ('constant',) * len(w_shape)
     return _filters_core._generate_nd_kernel(
         name,
         pre,
         found,
-        '',
+        post,
         modes, w_shape, int_type, offsets, 0, ctype='Y',
         has_weights=has_weights, has_structure=False, has_mask=masked,
-        binary_morphology=True)
+        binary_morphology=True, track_changes=track_changes)
 
 
 def _center_is_true(structure, origin):
@@ -244,6 +265,7 @@ def _binary_erosion(input, structure, iterations, mask, output, border_value,
     erode_kernel = _get_binary_erosion_kernel(
         structure_shape, int_type, offsets, center_is_true, border_value,
         invert, masked, all_weights_nonzero,
+        track_changes=iterations != 1,
     )
     if all_weights_nonzero:
         if masked:
@@ -269,9 +291,10 @@ def _binary_erosion(input, structure, iterations, mask, output, border_value,
         tmp_out = output
         if iterations >= 1 and not iterations & 1:
             tmp_in, tmp_out = tmp_out, tmp_in
-        tmp_out = erode_kernel(*in_args, tmp_out)
-        # TODO: kernel doesn't return the changed status, so determine it here
-        changed = not (input == tmp_out).all()  # synchronize!
+        changed_flag = cupy.empty(1, dtype=cupy.int32)
+        changed_flag.fill(0)
+        erode_kernel(*in_args, tmp_out, changed_flag)
+        changed = bool(changed_flag.get()[0])  # synchronize!
         ii = 1
         while ii < iterations or ((iterations < 1) and changed):
             tmp_in, tmp_out = tmp_out, tmp_in
@@ -285,10 +308,11 @@ def _binary_erosion(input, structure, iterations, mask, output, border_value,
                     in_args = (tmp_in, structure, mask)
                 else:
                     in_args = (tmp_in, structure)
-            tmp_out = erode_kernel(*in_args, tmp_out)
-            changed = not (tmp_in == tmp_out).all()
+            changed_flag.fill(0)
+            erode_kernel(*in_args, tmp_out, changed_flag)
+            changed = bool(changed_flag.get()[0])  # synchronize!
             ii += 1
-            if not changed and (not ii & 1):  # synchronize!
+            if not changed and (not ii & 1):
                 # can exit early if nothing changed
                 # (only do this after even number of tmp_in/out swaps)
                 break

@@ -228,7 +228,8 @@ __device__ __forceinline__ bool nonzero(T x) { return x != static_cast<T>(0); }
 def _generate_nd_kernel(name, pre, found, post, modes, w_shape, int_type,
                         offsets, cval, ctype='X', preamble='', options=(),
                         has_weights=True, has_structure=False, has_mask=False,
-                        binary_morphology=False, all_weights_nonzero=False):
+                        binary_morphology=False, all_weights_nonzero=False,
+                        track_changes=False):
     # Currently this code uses CArray for weights but avoids using CArray for
     # the input data and instead does the indexing itself since it is faster.
     # If CArray becomes faster than follow the comments that start with
@@ -243,6 +244,8 @@ def _generate_nd_kernel(name, pre, found, post, modes, w_shape, int_type,
     if has_mask:
         in_params += ', raw M mask'
     out_params = 'Y y'
+    if track_changes:
+        out_params += ', raw int32 changed'
 
     constant_mode = False
     if isinstance(modes, str):
@@ -346,6 +349,8 @@ def _generate_nd_kernel(name, pre, found, post, modes, w_shape, int_type,
         name += '_with_structure'
     if has_mask:
         name += '_with_mask'
+    if track_changes:
+        name += '_track_changed'
     preamble = includes + _CAST_FUNCTION + preamble
     return cupy.ElementwiseKernel(in_params, out_params, operation, name,
                                   reduce_dims=False, preamble=preamble,

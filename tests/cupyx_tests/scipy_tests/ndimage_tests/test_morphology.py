@@ -499,6 +499,46 @@ class TestBinaryErosionAndDilation:
         return self._filter(xp, scp, x)
 
 
+@testing.parameterize(*testing.product({
+    'filter': ['binary_erosion', 'binary_dilation'],
+    'iterations': [0, 3, 5, 9],
+    'x_dtype': [bool, numpy.uint8],
+}))
+@testing.with_requires('scipy')
+class TestBinaryErosionAndDilationChangeTracking:
+
+    @testing.numpy_cupy_array_equal(scipy_name='scp')
+    def test_binary_iterative_change_tracking(self, xp, scp):
+        structure = xp.asarray([[0, 1, 0],
+                                [1, 1, 1],
+                                [0, 1, 0]], dtype=bool)
+        x = xp.asarray(
+            [
+                [0, 0, 0, 0, 0, 0, 0],
+                [0, 2, 2, 2, 0, 0, 0],
+                [0, 2, 2, 2, 0, 1, 0],
+                [0, 2, 2, 2, 0, 1, 0],
+                [0, 0, 0, 0, 0, 1, 0],
+                [0, 0, 0, 0, 0, 0, 0],
+            ],
+            dtype=self.x_dtype,
+        )
+        # scale up the test pattern above by a factor of 3 in size
+        x = xp.kron(x, xp.ones((3, 3), dtype=self.x_dtype))
+
+        filter = getattr(scp.ndimage, self.filter)
+        return filter(
+            x,
+            structure,
+            iterations=self.iterations,
+            mask=None,
+            output=None,
+            border_value=0,
+            origin=0,
+            brute_force=True,
+        )
+
+
 @testing.parameterize(*(
     testing.product({  # cases with boolean input and output
         'x_dtype': [bool],
