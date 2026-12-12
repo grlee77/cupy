@@ -17,7 +17,7 @@ from cupyx.scipy.ndimage import _filters
 @cupy.memoize(for_each_device=True)
 def _get_binary_erosion_kernel(
     w_shape, int_type, offsets, center_is_true, border_value, invert, masked,
-    all_weights_nonzero
+    all_weights_nonzero, sparse_key=None
 ):
     if invert:
         border_value = int(not border_value)
@@ -70,6 +70,14 @@ def _get_binary_erosion_kernel(
     has_weights = not all_weights_nonzero
 
     modes = ('constant',) * len(w_shape)
+    if sparse_key is not None:
+        return _filters_core._generate_sparse_nd_kernel(
+            name,
+            pre,
+            found,
+            '',
+            modes, w_shape, int_type, offsets, 0, sparse_key, ctype='Y',
+            has_mask=masked, binary_morphology=True)
     return _filters_core._generate_nd_kernel(
         name,
         pre,
@@ -229,22 +237,33 @@ def _binary_erosion(input, structure, iterations, mask, output, border_value,
         all_weights_nonzero = True
         center_is_true = True
         host_structure = None
+        sparse = None
     else:
         _, all_weights_nonzero, host_structure = _util._inspect_footprint(
             structure)
         if all_weights_nonzero:
             center_is_true = True
-        elif host_structure is not None:
-            center_is_true = bool(host_structure[offsets])
+            sparse = None
         else:
-            center_is_true = _center_is_true(structure, origin)
+            if host_structure is not None:
+                center_is_true = bool(host_structure[offsets])
+            else:
+                center_is_true = _center_is_true(structure, origin)
+            sparse = _filters_core._classify_sparse_footprint(
+                host_structure, offsets, skip_center=center_is_true)
+
+    if sparse is not None:
+        sparse_key, sparse_args = sparse
+    else:
+        sparse_key, sparse_args = None, ()
 
     erode_kernel = _get_binary_erosion_kernel(
         structure_shape, int_type, offsets, center_is_true, border_value,
-        invert, masked, all_weights_nonzero,
+        invert, masked, all_weights_nonzero, sparse_key=sparse_key,
     )
-    if all_weights_nonzero:
-        tail_args = (mask,) if masked else ()
+    omit_weights = all_weights_nonzero or sparse_key is not None
+    if omit_weights:
+        tail_args = ((mask,) if masked else ()) + sparse_args
     else:
         tail_args = (structure, mask) if masked else (structure,)
     in_args = (input, *tail_args)

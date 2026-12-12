@@ -158,7 +158,8 @@ def _run_1d_filters(filters, input, axes, args, output, modes, cval, origin=0):
 
 
 def _call_kernel(kernel, input, weights, output, structure=None,
-                 weights_dtype=numpy.float64, structure_dtype=numpy.float64):
+                 weights_dtype=numpy.float64, structure_dtype=numpy.float64,
+                 extra_args=()):
     """
     Calls a constructed ElementwiseKernel. The kernel must take an input image,
     an optional array of weights, an optional array for the structure, and an
@@ -187,6 +188,8 @@ def _call_kernel(kernel, input, weights, output, structure=None,
     if structure is not None:
         structure = cupy.ascontiguousarray(structure, structure_dtype)
         args.append(structure)
+    if extra_args:
+        args.extend(extra_args)
     output = _util._get_output(output, input, None, complex_output)
     needs_temp = cupy.shares_memory(output, input, 'MAY_SHARE_BOUNDS')
     if needs_temp:
@@ -358,6 +361,279 @@ def _generate_nd_kernel(name, pre, found, post, modes, w_shape, int_type,
         name += '_i64'
     if has_structure:
         name += '_with_structure'
+    if has_mask:
+        name += '_with_mask'
+    preamble = includes + _CAST_FUNCTION + preamble
+    return cupy.ElementwiseKernel(in_params, out_params, operation, name,
+                                  reduce_dims=False, preamble=preamble,
+                                  options=options)
+
+
+_MAX_BITMASK_FOOTPRINT_SIZE = 32
+
+
+def _classify_sparse_footprint(host_fp, offsets, skip_center=True):
+    """Classify a sparse boolean footprint for specialized kernel generation.
+
+    Returns ``(sparse_key, extra_args)`` or ``None``:
+    - ``('cross', shape), ()`` for axis-aligned crosses centered at ``offsets``
+    - ``('bitmask', shape), (uint32(fp_mask),)`` for other small sparse
+      footprints (``size <= 32``) passed as a register bitmask
+    - ``None`` to use the generic ND loop.
+    """
+    if host_fp is None or host_fp.ndim == 0:
+        return None
+    cached = _util._cached_host_sparse.get(id(host_fp))
+    if cached is not None and cached[0] == offsets:
+        return cached[1], ()
+    size = host_fp.size
+    nnz = int(host_fp.sum())
+    if nnz == 0 or nnz == size:
+        return None
+    ndim = host_fp.ndim
+    if ndim >= 2 and bool(host_fp[offsets]):
+        expected_cross_nnz = 1 + sum(s - 1 for s in host_fp.shape)
+        if nnz == expected_cross_nnz:
+            is_cross = True
+            for d, s in enumerate(host_fp.shape):
+                if s > 1:
+                    slc = tuple(
+                        slice(None) if j == d else offsets[j]
+                        for j in range(ndim)
+                    )
+                    if not bool(host_fp[slc].all()):
+                        is_cross = False
+                        break
+            if is_cross:
+                return ('cross', host_fp.shape), ()
+
+    if size <= _MAX_BITMASK_FOOTPRINT_SIZE:
+        raw = host_fp.tobytes()
+        mask = 0
+        for idx, b in enumerate(raw):
+            if b:
+                mask |= 1 << idx
+        if skip_center:
+            center_idx = 0
+            for o, s in zip(offsets, host_fp.shape):
+                center_idx = center_idx * s + o
+            mask &= ~(1 << center_idx)
+        return ('bitmask', host_fp.shape), (numpy.uint32(mask),)
+    return None
+
+
+def _generate_sparse_nd_kernel(
+    name,
+    pre,
+    found,
+    post,
+    modes,
+    w_shape,
+    int_type,
+    offsets,
+    cval,
+    sparse_key,
+    ctype='X',
+    preamble='',
+    options=(),
+    has_mask=False,
+    binary_morphology=False,
+):
+    """Generate weight-free ElementwiseKernel for cross/bitmask footprints."""
+    kind, _ = sparse_key
+    ndim = len(w_shape)
+    in_params = 'raw X x'
+    if has_mask:
+        in_params += ', raw M mask'
+    if kind == 'bitmask':
+        in_params += ', uint32 fp_mask'
+    out_params = 'Y y'
+
+    if isinstance(modes, str):
+        modes = 'grid-wrap' if modes == 'wrap' else modes
+        modes = (modes,) * ndim
+        num_unique_modes = 1
+    else:
+        modes = tuple('grid-wrap' if m == 'wrap' else m for m in modes)
+        num_unique_modes = len(set(modes))
+
+    size = ('%s xsize_{j} = x.shape()[{j}], ysize_{j} = _raw_y.shape()[{j}]'
+            ', xstride_{j} = x.strides()[{j}];' % int_type)
+    sizes = [size.format(j=j) for j in range(ndim)]
+    inds = _util._generate_indices_ops(ndim, int_type, (0,) * ndim)
+
+    if cval is numpy.nan:
+        cval_str = 'CUDART_NAN'
+    elif cval == numpy.inf:
+        cval_str = 'CUDART_INF'
+    elif cval == -numpy.inf:
+        cval_str = '-CUDART_INF'
+    else:
+        cval_str = str(cval)
+
+    def _format_tap(expr, oob_cond=None):
+        raw_value = f'(*(X*)&data[{expr}])'
+        if binary_morphology:
+            cond = oob_cond if oob_cond else 'false'
+            return found.format(cond=cond, value=raw_value)
+        if oob_cond:
+            val_expr = (
+                f'(({oob_cond}) ? cast<{ctype}>({cval_str}) : {raw_value})'
+            )
+        else:
+            val_expr = raw_value
+        return found.format(value=val_expr)
+
+    cbytes = []
+    body_blocks = []
+    if kind == 'cross':
+        cbytes = [
+            f'{int_type} cbyte_{j} = ind_{j} * xstride_{j};'
+            for j in range(ndim)
+        ]
+        cbytes.append(
+            f'{int_type} cbyte_all = '
+            + ' + '.join(f'cbyte_{j}' for j in range(ndim))
+            + ';'
+        )
+        for d, s in enumerate(w_shape):
+            if s <= 1:
+                continue
+            is_const = modes[d] in ('constant', 'grid-constant')
+            boundary_d = (
+                ''
+                if is_const
+                else _util._generate_boundary_condition_ops(
+                    modes[d], f'ix_{d}', f'xsize_{d}', int_type
+                )
+            )
+            oob_d = (
+                f'(ix_{d} < 0 || ix_{d} >= xsize_{d})' if is_const else None
+            )
+            tap_d = _format_tap(f'base_{d} + ix_{d} * xstride_{d}', oob_d)
+            axis_lines = [
+                '{',
+                f'    {int_type} base_{d} = cbyte_all - cbyte_{d};',
+            ]
+            if offsets[d] > 0:
+                axis_lines.append(
+                    f"""    for (int delta = {-offsets[d]}; delta < 0; """
+                    f"""delta++) {{
+        {int_type} ix_{d} = ind_{d} + delta;
+        {boundary_d}
+        {tap_d}
+    }}"""
+                )
+            if offsets[d] + 1 < s:
+                axis_lines.append(
+                    f"""    for (int delta = 1; delta < {s - offsets[d]}; """
+                    f"""delta++) {{
+        {int_type} ix_{d} = ind_{d} + delta;
+        {boundary_d}
+        {tap_d}
+    }}"""
+                )
+            axis_lines.append('}')
+            body_blocks.append('\n'.join(axis_lines))
+        shape_tag = '_w' + '_'.join(f'{x}' for x in w_shape) + '_sparse_cross'
+    elif kind == 'bitmask':
+        lines = ['unsigned int iws = 0;']
+        oob_terms = []
+        expr_terms = []
+        for j in range(ndim - 1):
+            if w_shape[j] == 1:
+                lines.append(
+                    f'{{ {int_type} byte_{j} = ind_{j} * xstride_{j};'
+                )
+                expr_terms.append(f'byte_{j}')
+            else:
+                is_const = modes[j] in ('constant', 'grid-constant')
+                lines.append(
+                    f'for (int iw_{j} = 0; iw_{j} < {w_shape[j]}; iw_{j}++) {{'
+                )
+                lines.append(
+                    f'    {int_type} ix_{j} = '
+                    f'ind_{j} + (iw_{j} - {offsets[j]});'
+                )
+                if is_const:
+                    lines.append(
+                        f'    bool oob_{j} = '
+                        f'(ix_{j} < 0 || ix_{j} >= xsize_{j});'
+                    )
+                    oob_terms.append(f'oob_{j}')
+                else:
+                    lines.append(
+                        _util._generate_boundary_condition_ops(
+                            modes[j], f'ix_{j}', f'xsize_{j}', int_type
+                        )
+                    )
+                lines.append(
+                    f'    {int_type} byte_{j} = ix_{j} * xstride_{j};'
+                )
+                expr_terms.append(f'byte_{j}')
+
+        last = ndim - 1
+        lines.append(
+            f'for (int iw_{last} = 0; '
+            f'iw_{last} < {w_shape[last]}; iw_{last}++) {{'
+        )
+        lines.append('    if (fp_mask & (1u << iws)) {')
+        if w_shape[last] == 1:
+            expr_terms.append(f'ind_{last} * xstride_{last}')
+            oob_cond = ' || '.join(oob_terms) if oob_terms else None
+        else:
+            is_const = modes[last] in ('constant', 'grid-constant')
+            lines.append(
+                f'        {int_type} ix_{last} = '
+                f'ind_{last} + (iw_{last} - {offsets[last]});'
+            )
+            if is_const:
+                all_oob = oob_terms + [
+                    f'(ix_{last} < 0 || ix_{last} >= xsize_{last})'
+                ]
+                oob_cond = ' || '.join(all_oob)
+            else:
+                lines.append(
+                    _util._generate_boundary_condition_ops(
+                        modes[last], f'ix_{last}', f'xsize_{last}', int_type
+                    )
+                )
+                oob_cond = ' || '.join(oob_terms) if oob_terms else None
+            expr_terms.append(f'ix_{last} * xstride_{last}')
+        lines.append(_format_tap(' + '.join(expr_terms), oob_cond))
+        lines.append('    }')
+        lines.append('    iws++;')
+        lines.append('}' * ndim)
+        body_blocks.append('\n'.join(lines))
+        shape_tag = '_w' + '_'.join(f'{x}' for x in w_shape) + '_sparse_mask'
+    else:
+        raise ValueError(f'Unknown sparse_key kind: {kind!r}')
+
+    operation = '''
+    {sizes}
+    {inds}
+    {cbytes}
+    // don't use a CArray for indexing (faster to deal with indexing ourselves)
+    const unsigned char* data = (const unsigned char*)&x[0];
+    {pre}
+    {body}
+    {post}
+    '''.format(
+        sizes='\n'.join(sizes),
+        inds=inds,
+        cbytes='\n'.join(cbytes),
+        pre=pre,
+        body='\n'.join(body_blocks),
+        post=post,
+    )
+
+    if num_unique_modes > 1:
+        mode_str = '_'.join(m.replace('-', '_') for m in modes)
+    else:
+        mode_str = modes[0].replace('-', '_')
+    name = f'cupyx_scipy_ndimage_{name}_{ndim}d_{mode_str}{shape_tag}'
+    if int_type == 'ptrdiff_t':
+        name += '_i64'
     if has_mask:
         name += '_with_mask'
     preamble = includes + _CAST_FUNCTION + preamble

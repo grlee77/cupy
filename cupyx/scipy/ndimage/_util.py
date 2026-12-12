@@ -13,11 +13,16 @@ _SMALL_FOOTPRINT_SYNC_LIMIT = 32768
 _MAX_PERMANENT_DEFAULT_RANK = 4
 # id(array) -> (any_nonzero, all_nonzero, host_bool_ndarray) for immutable
 # permanent default structures.
-_cached_footprint_host = {}
+_cached_footprint_host: dict[int, tuple[bool, bool, numpy.ndarray]] = {}
 # Per-device permanent (non-evicting) default connectivity-1 cross structures
 # for rank 1..4 (120 B/device total), safe for CUDA Graph capture & replay.
-_permanent_default_structures = {}
+_permanent_default_structures: dict[tuple[int, int], cupy.ndarray] = {}
 _permanent_default_lock = threading.Lock()
+# id(host_bool_ndarray) -> (default_offsets, sparse_key) for immutable cached
+# default structures.
+_cached_host_sparse: dict[
+    int, tuple[tuple[int, ...], tuple[str, tuple[int, ...]]]
+] = {}
 
 
 @cupy._util.memoize(for_each_device=True)
@@ -30,7 +35,9 @@ def _is_stream_capturing():
     if runtime.is_hip:
         return False
     stream = cupy.cuda.get_current_stream()
-    return stream.ptr not in (0, runtime.streamLegacy) and stream.is_capturing()
+    return (
+        stream.ptr not in (0, runtime.streamLegacy) and stream.is_capturing()
+    )
 
 
 def _make_binary_structure_host(rank, connectivity):
@@ -70,6 +77,9 @@ def _permanent_default_binary_structure(rank):
         host.setflags(write=False)
         any_nz = bool(host.any())
         all_nz = bool(host.all()) if any_nz else False
+        if rank >= 2:
+            _cached_host_sparse[id(host)] = (
+                (1,) * rank, ('cross', host.shape))
         with cupy.cuda.Device(device_id):
             stream = _get_cache_init_stream()
             with stream:

@@ -911,12 +911,19 @@ def _min_or_max_filter(input, size, ftprnt, structure, output, mode, cval,
 
     orig_axes = _util._check_axes(axes, input.ndim)
     orig_num_axes = len(orig_axes)
-    sizes, ftprnt, structure = _filters_core._check_size_footprint_structure(
-        orig_num_axes, size, ftprnt, structure)
+    sizes, ftprnt, structure, host_fp = (
+        _filters_core._check_size_footprint_structure(
+            orig_num_axes, size, ftprnt, structure,
+            return_host_footprint=True,
+        )
+    )
 
     axes, ftprnt, origins, modes, int_type = _filters_core._check_nd_args(
         input, ftprnt, mode, origin, 'footprint', sizes=sizes, axes=orig_axes,
         raise_on_zero_size_weight=True)
+    if (host_fp is not None and ftprnt is not None
+            and host_fp.shape != ftprnt.shape):
+        host_fp = host_fp.reshape(ftprnt.shape)
     if cval is cupy.nan:
         raise NotImplementedError("NaN cval is unsupported")
 
@@ -936,12 +943,31 @@ def _min_or_max_filter(input, size, ftprnt, structure, output, mode, cval,
         )
 
     offsets = _filters_core._origins_to_offsets(origins, ftprnt.shape)
+    has_central_value = (
+        bool(host_fp[offsets]) if host_fp is not None
+        else bool(ftprnt[offsets])
+    )
+    sparse = (
+        _filters_core._classify_sparse_footprint(
+            host_fp, offsets, skip_center=has_central_value)
+        if structure is None
+        else None
+    )
+    if sparse is not None:
+        sparse_key, sparse_args = sparse
+        ftprnt_arg = None
+    else:
+        sparse_key, sparse_args = None, ()
+        ftprnt_arg = ftprnt
     kernel = _get_min_or_max_kernel(modes, ftprnt.shape, func,
                                     offsets, float(cval), int_type,
+                                    has_weights=sparse_key is None,
                                     has_structure=structure is not None,
-                                    has_central_value=bool(ftprnt[offsets]))
-    return _filters_core._call_kernel(kernel, input, ftprnt, output,
-                                      structure, weights_dtype=bool)
+                                    has_central_value=has_central_value,
+                                    sparse_key=sparse_key)
+    return _filters_core._call_kernel(kernel, input, ftprnt_arg, output,
+                                      structure, weights_dtype=bool,
+                                      extra_args=sparse_args)
 
 
 def minimum_filter1d(input, size, axis=-1, output=None, mode="reflect",
@@ -1062,7 +1088,8 @@ def _min_or_max_1d(input, size, axis=-1, output=None, mode="reflect", cval=0.0,
 @cupy._util.memoize(for_each_device=True)
 def _get_min_or_max_kernel(modes, w_shape, func, offsets, cval, int_type,
                            has_weights=True, has_structure=False,
-                           has_central_value=True, use_double=False):
+                           has_central_value=True, use_double=False,
+                           sparse_key=None):
     # Promote to double only when constant-mode cval cannot be represented
     # exactly in input dtype (e.g., fractional/out-of-range cval on integers).
     ctype = 'double' if use_double else 'X'
@@ -1083,6 +1110,12 @@ def _get_min_or_max_kernel(modes, w_shape, func, offsets, cval, int_type,
         # seed with that value. Instead we keep track of having set `value`.
         pre = '{} value; bool set = false;'
         found = 'value = set ? {func}({value}, value) : {value}; set=true;'
+
+    if sparse_key is not None and not has_structure:
+        return _filters_core._generate_sparse_nd_kernel(
+            func + ('_f64' if use_double else ''), pre.format(ctype),
+            found.format(func=func, value=value), 'y = cast<Y>(value);',
+            modes, w_shape, int_type, offsets, cval, sparse_key, ctype=ctype)
 
     return _filters_core._generate_nd_kernel(
         func + ('_f64' if use_double else ''), pre.format(ctype),
