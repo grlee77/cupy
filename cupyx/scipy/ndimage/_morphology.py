@@ -10,6 +10,7 @@ from cupy import _core
 
 from cupyx.scipy.ndimage import _binary_bitpack as _bitpack
 from cupyx.scipy.ndimage import _filters_core
+from cupyx.scipy.ndimage import _rle_2d
 from cupyx.scipy.ndimage import _measurements
 from cupyx.scipy.ndimage import _util
 from cupyx.scipy.ndimage import _filters
@@ -308,6 +309,37 @@ def _binary_erosion(input, structure, iterations, mask, output, border_value,
                         break
                     cur_src = tmp_out
                     tmp_in, tmp_out = tmp_out, tmp_in
+            if temp_needed:
+                _core.elementwise_copy(output, temp)
+                output = temp
+            return output
+
+    if (
+        iterations == 1
+        and not masked
+        and num_axes == 2
+        and ndim == 2
+        and not all_weights_nonzero
+        and not isinstance(structure, tuple)
+        and host_structure is not None
+        and (sparse is None or host_structure.size >= 49)
+        and input.dtype == cupy.bool_
+        and output.dtype == cupy.bool_
+    ):
+        rle_in = (
+            input.copy(order='C')
+            if cupy.shares_memory(input, output, 'MAY_SHARE_BOUNDS')
+            else input
+        )
+        if _rle_2d._try_rle_2d_filter(
+            rle_in,
+            output,
+            host_structure,
+            offsets,
+            'constant',
+            bool(border_value),
+            'max' if invert else 'min',
+        ):
             if temp_needed:
                 _core.elementwise_copy(output, temp)
                 output = temp

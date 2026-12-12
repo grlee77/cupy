@@ -13,6 +13,7 @@ from cupyx.scipy.ndimage import _util
 from cupyx.scipy.ndimage import _filters_core
 from cupyx.scipy.ndimage import _filters_generic
 from cupyx.scipy.ndimage import _minmax_1d
+from cupyx.scipy.ndimage import _rle_2d
 
 
 def correlate(input, weights, output=None, mode='reflect', cval=0.0, origin=0,
@@ -954,6 +955,23 @@ def _min_or_max_filter(input, size, ftprnt, structure, output, mode, cval,
         if structure is None
         else None
     )
+    if (
+        structure is None
+        and input.ndim == 2
+        and host_fp is not None
+        and len(set(modes)) == 1
+        and (sparse is None or host_fp.size >= 49)
+    ):
+        rle_out = _util._get_output(output, input)
+        rle_in = (
+            input.copy(order='C')
+            if cupy.shares_memory(input, rle_out, 'MAY_SHARE_BOUNDS')
+            else input
+        )
+        if _rle_2d._try_rle_2d_filter(
+            rle_in, rle_out, host_fp, offsets, modes[0], cval, func
+        ):
+            return rle_out
     if sparse is not None:
         sparse_key, sparse_args = sparse
         ftprnt_arg = None
