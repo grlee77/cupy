@@ -14,6 +14,7 @@ from cupyx.scipy.ndimage import _filters_core
 from cupyx.scipy.ndimage import _filters_generic
 from cupyx.scipy.ndimage import _minmax_1d
 from cupyx.scipy.ndimage import _rle_2d
+from cupyx.scipy.ndimage import _rle_3d
 
 
 def correlate(input, weights, output=None, mode='reflect', cval=0.0, origin=0,
@@ -969,6 +970,23 @@ def _min_or_max_filter(input, size, ftprnt, structure, output, mode, cval,
             else input
         )
         if _rle_2d._try_rle_2d_filter(
+            rle_in, rle_out, host_fp, offsets, modes[0], cval, func
+        ):
+            return rle_out
+    if (
+        structure is None
+        and input.ndim == 3
+        and host_fp is not None
+        and len(set(modes)) == 1
+        and sparse is None
+    ):
+        rle_out = _util._get_output(output, input)
+        rle_in = (
+            input.copy(order='C')
+            if cupy.shares_memory(input, rle_out, 'MAY_SHARE_BOUNDS')
+            else input
+        )
+        if _rle_3d._try_rle_3d_filter(
             rle_in, rle_out, host_fp, offsets, modes[0], cval, func
         ):
             return rle_out
