@@ -12,6 +12,7 @@ from cupy._core import internal
 from cupyx.scipy.ndimage import _util
 from cupyx.scipy.ndimage import _filters_core
 from cupyx.scipy.ndimage import _filters_generic
+from cupyx.scipy.ndimage import _minmax_1d
 
 
 def correlate(input, weights, output=None, mode='reflect', cval=0.0, origin=0,
@@ -1078,6 +1079,14 @@ def _min_or_max_1d(input, size, axis=-1, output=None, mode="reflect", cval=0.0,
         axes=None)
     offsets = _filters_core._origins_to_offsets(origins, w_shape)
     use_double = _min_or_max_1d_needs_double(input, output, modes[axis], cval)
+    if _minmax_1d._can_use_fast_1d(
+        input, size, axis, output, modes[axis], cval, use_double
+    ):
+        res = _minmax_1d._shmem_min_or_max_1d(
+            input, size, axis, output, modes[axis], cval, origins[axis], func
+        )
+        if res is not None:
+            return res
     kernel = _get_min_or_max_kernel(modes, w_shape, func, offsets,
                                     float(cval), int_type, has_weights=False,
                                     use_double=use_double)
