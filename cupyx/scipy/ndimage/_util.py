@@ -178,6 +178,10 @@ def _generate_boundary_condition_ops(mode, ix, xsize, int_t="int",
         {ix} %= {xsize} * 2;
         {ix} = {min}({ix}, 2 * {xsize} - 1 - {ix});'''.format(
             ix=ix, xsize=xsize, min=min_func)
+        if not float_ix:
+            ops = '''
+        if ({ix} < 0 || {ix} >= {xsize}) {{{ops}
+        }}'''.format(ix=ix, xsize=xsize, ops=ops)
     elif mode == 'mirror':
         ops = '''
         if ({xsize} == 1) {{
@@ -189,6 +193,10 @@ def _generate_boundary_condition_ops(mode, ix, xsize, int_t="int",
             {ix} = 1 + ({ix} - 1) % (({xsize} - 1) * 2);
             {ix} = {min}({ix}, 2 * {xsize} - 2 - {ix});
         }}'''.format(ix=ix, xsize=xsize, min=min_func)
+        if not float_ix:
+            ops = '''
+        if ({ix} < 0 || {ix} >= {xsize}) {{{ops}
+        }}'''.format(ix=ix, xsize=xsize, ops=ops)
     elif mode == 'nearest':
         ops = '''
         {ix} = {min}({max}(({T}){ix}, ({T})0), ({T})({xsize} - 1));'''.format(
@@ -199,9 +207,13 @@ def _generate_boundary_condition_ops(mode, ix, xsize, int_t="int",
     elif mode == 'grid-wrap':
         ops = '''
         {ix} %= {xsize};
-        while ({ix} < 0) {{
+        if ({ix} < 0) {{
             {ix} += {xsize};
         }}'''.format(ix=ix, xsize=xsize)
+        if not float_ix:
+            ops = '''
+        if ({ix} < 0 || {ix} >= {xsize}) {{{ops}
+        }}'''.format(ix=ix, xsize=xsize, ops=ops)
     elif mode == 'wrap':
         ops = '''
         if ({ix} < 0) {{
