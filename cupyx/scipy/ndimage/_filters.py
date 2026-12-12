@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import math
+import operator
+
 import numpy
 
 import cupy
@@ -995,16 +998,63 @@ def maximum_filter1d(input, size, axis=-1, output=None, mode="reflect",
     return _min_or_max_1d(input, size, axis, output, mode, cval, origin, 'max')
 
 
+def _min_or_max_1d_needs_double(input, output, mode, cval):
+    """Return whether 1D min/max must promote to double for SciPy parity."""
+    if mode not in ('constant', 'grid-constant'):
+        return False
+    dtype = input.dtype
+    if dtype == numpy.float64:
+        return False
+    if output is None:
+        out_dtype = dtype
+    elif isinstance(output, cupy.ndarray):
+        out_dtype = output.dtype
+    else:
+        out_dtype = cupy.dtype(output)
+
+    cval_f = float(cval)
+    if dtype.kind == 'b':
+        return cval_f not in (0.0, 1.0)
+    if dtype.kind in 'iu':
+        if not math.isfinite(cval_f):
+            return True
+        cval_i = int(cval_f)
+        if cval_f != cval_i:
+            return True
+        limits = numpy.iinfo(dtype)
+        if not (limits.min <= cval_i <= limits.max):
+            return True
+        return float(cval_i) != cval_f
+    if dtype.kind == 'f':
+        if numpy.isnan(cval_f) or numpy.isinf(cval_f):
+            return False
+        if out_dtype == dtype:
+            return False
+        with numpy.errstate(over='ignore'):
+            staged = dtype.type(cval_f)
+            return not numpy.isfinite(staged) or float(staged) != cval_f
+    return True
+
+
 def _min_or_max_1d(input, size, axis=-1, output=None, mode="reflect", cval=0.0,
                    origin=0, func='min'):
-    ftprnt = cupy.ones(size, dtype=bool)
-    ftprnt, origin = _filters_core._convert_1d_args(input.ndim, ftprnt,
-                                                    origin, axis)
-    axes, ftprnt, origins, modes, int_type = _filters_core._check_nd_args(
-        input, ftprnt, mode, origin, 'footprint', axes=None)
-    offsets = _filters_core._origins_to_offsets(origins, ftprnt.shape)
-    kernel = _get_min_or_max_kernel(modes, ftprnt.shape, func, offsets,
-                                    float(cval), int_type, has_weights=False)
+    size = operator.index(size)
+    if size < 1:
+        raise RuntimeError('incorrect filter size')
+    axis = internal._normalize_axis_index(axis, input.ndim)
+    w_shape = [1] * input.ndim
+    w_shape[axis] = size
+    w_shape = tuple(w_shape)
+    origins = [0] * input.ndim
+    origins[axis] = _util._check_origin(origin, size)
+    axes, _, origins, modes, int_type = _filters_core._check_nd_args(
+        input, None, mode, tuple(origins), 'footprint', sizes=w_shape,
+        axes=None)
+    offsets = _filters_core._origins_to_offsets(origins, w_shape)
+    use_double = _min_or_max_1d_needs_double(input, output, modes[axis], cval)
+    kernel = _get_min_or_max_kernel(modes, w_shape, func, offsets,
+                                    float(cval), int_type, has_weights=False,
+                                    use_double=use_double)
     return _filters_core._call_kernel(kernel, input, None, output,
                                       weights_dtype=bool)
 
@@ -1012,13 +1062,12 @@ def _min_or_max_1d(input, size, axis=-1, output=None, mode="reflect", cval=0.0,
 @cupy._util.memoize(for_each_device=True)
 def _get_min_or_max_kernel(modes, w_shape, func, offsets, cval, int_type,
                            has_weights=True, has_structure=False,
-                           has_central_value=True):
-    # When there are no 'weights' (the footprint, for the 1D variants) then
-    # we need to make sure intermediate results are stored as doubles for
-    # consistent results with scipy.
-    ctype = 'X' if has_weights else 'double'
+                           has_central_value=True, use_double=False):
+    # Promote to double only when constant-mode cval cannot be represented
+    # exactly in input dtype (e.g., fractional/out-of-range cval on integers).
+    ctype = 'double' if use_double else 'X'
     value = '{value}'
-    if not has_weights:
+    if use_double:
         value = 'cast<double>({})'.format(value)
 
     # Having a non-flat structure biases the values
@@ -1036,7 +1085,7 @@ def _get_min_or_max_kernel(modes, w_shape, func, offsets, cval, int_type,
         found = 'value = set ? {func}({value}, value) : {value}; set=true;'
 
     return _filters_core._generate_nd_kernel(
-        func, pre.format(ctype),
+        func + ('_f64' if use_double else ''), pre.format(ctype),
         found.format(func=func, value=value), 'y = cast<Y>(value);',
         modes, w_shape, int_type, offsets, cval, ctype=ctype,
         has_weights=has_weights, has_structure=has_structure)
