@@ -16,35 +16,48 @@ def _origins_to_offsets(origins, w_shape):
 
 
 def _check_size_footprint_structure(ndim, size, footprint, structure,
-                                    stacklevel=3, force_footprint=False):
+                                    stacklevel=3, force_footprint=False,
+                                    return_host_footprint=False):
     if structure is None and footprint is None:
         if size is None:
             raise RuntimeError("no footprint or filter size provided")
         sizes = _util._fix_sequence_arg(size, ndim, 'size', int)
         if force_footprint:
-            return None, cupy.ones(sizes, bool), None
-        return sizes, None, None
+            res = (None, cupy.ones(sizes, bool), None)
+            return (*res, None) if return_host_footprint else res
+        res = (sizes, None, None)
+        return (*res, None) if return_host_footprint else res
     if size is not None:
         warnings.warn("ignoring size because {} is set".format(
             'structure' if footprint is None else 'footprint'),
             UserWarning, stacklevel=stacklevel+1)
 
+    host_footprint = None
+    all_nonzero = False
     if footprint is not None:
-        footprint = cupy.array(footprint, bool, True, 'C')
-        if not footprint.any():
+        if not (isinstance(footprint, cupy.ndarray)
+                and footprint.dtype == bool
+                and footprint.flags.c_contiguous):
+            footprint = cupy.ascontiguousarray(footprint, dtype=bool)
+        any_nonzero, all_nonzero, host_footprint = _util._inspect_footprint(
+            footprint)
+        if not any_nonzero:
             raise ValueError("all-zero footprint is not supported")
 
     if structure is None:
-        if not force_footprint and footprint.all():
+        if not force_footprint and all_nonzero:
             if footprint.ndim != ndim:
                 raise RuntimeError("size must have length equal to input rank")
-            return footprint.shape, None, None
-        return None, footprint, None
+            res = (footprint.shape, None, None)
+            return (*res, host_footprint) if return_host_footprint else res
+        res = (None, footprint, None)
+        return (*res, host_footprint) if return_host_footprint else res
 
     structure = cupy.ascontiguousarray(structure)
     if footprint is None:
         footprint = cupy.ones(structure.shape, bool)
-    return None, footprint, structure
+    res = (None, footprint, structure)
+    return (*res, host_footprint) if return_host_footprint else res
 
 
 def _convert_1d_args(ndim, weights, origin, axis):

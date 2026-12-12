@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import math
 import operator
 import warnings
 
@@ -167,9 +166,7 @@ def _binary_erosion(input, structure, iterations, mask, output, border_value,
     axes = _util._check_axes(axes, ndim)
     num_axes = len(axes)
     if structure is None:
-        structure = generate_binary_structure(num_axes, 1)
-        all_weights_nonzero = input.ndim == 1
-        center_is_true = True
+        structure = _util._permanent_default_binary_structure(num_axes)
         structure_shape = structure.shape
     elif isinstance(structure, tuple):
         # For a structure that is true everywhere, can just provide the shape
@@ -229,15 +226,16 @@ def _binary_erosion(input, structure, iterations, mask, output, border_value,
     int_type = _util._get_inttype(input)
     offsets = _filters_core._origins_to_offsets(origin, structure_shape)
     if isinstance(structure, tuple):
-        nnz = math.prod(structure_shape)
         all_weights_nonzero = True
         center_is_true = True
+        host_structure = None
     else:
-        # synchronize required to determine if all weights are non-zero
-        nnz = int(cupy.count_nonzero(structure))
-        all_weights_nonzero = nnz == structure.size
+        _, all_weights_nonzero, host_structure = _util._inspect_footprint(
+            structure)
         if all_weights_nonzero:
             center_is_true = True
+        elif host_structure is not None:
+            center_is_true = bool(host_structure[offsets])
         else:
             center_is_true = _center_is_true(structure, origin)
 
@@ -246,15 +244,10 @@ def _binary_erosion(input, structure, iterations, mask, output, border_value,
         invert, masked, all_weights_nonzero,
     )
     if all_weights_nonzero:
-        if masked:
-            in_args = (input, mask)
-        else:
-            in_args = (input,)
+        tail_args = (mask,) if masked else ()
     else:
-        if masked:
-            in_args = (input, structure, mask)
-        else:
-            in_args = (input, structure)
+        tail_args = (structure, mask) if masked else (structure,)
+    in_args = (input, *tail_args)
 
     if iterations == 1:
         output = erode_kernel(*in_args, output)
@@ -270,28 +263,31 @@ def _binary_erosion(input, structure, iterations, mask, output, border_value,
         if iterations >= 1 and not iterations & 1:
             tmp_in, tmp_out = tmp_out, tmp_in
         tmp_out = erode_kernel(*in_args, tmp_out)
-        # TODO: kernel doesn't return the changed status, so determine it here
-        changed = not (input == tmp_out).all()  # synchronize!
-        ii = 1
-        while ii < iterations or ((iterations < 1) and changed):
-            tmp_in, tmp_out = tmp_out, tmp_in
-            if all_weights_nonzero:
-                if masked:
-                    in_args = (tmp_in, mask)
-                else:
-                    in_args = (tmp_in,)
-            else:
-                if masked:
-                    in_args = (tmp_in, structure, mask)
-                else:
-                    in_args = (tmp_in, structure)
-            tmp_out = erode_kernel(*in_args, tmp_out)
-            changed = not (tmp_in == tmp_out).all()
-            ii += 1
-            if not changed and (not ii & 1):  # synchronize!
-                # can exit early if nothing changed
-                # (only do this after even number of tmp_in/out swaps)
-                break
+        if iterations >= 1:
+            # Skip per-iteration convergence reductions and host syncs for
+            # fixed iteration counts; poll periodically for very large counts.
+            for ii in range(1, iterations):
+                tmp_in, tmp_out = tmp_out, tmp_in
+                tmp_out = erode_kernel(tmp_in, *tail_args, tmp_out)
+                if (iterations > 64 and (ii + 1) % 64 == 0
+                        and (tmp_in == tmp_out).all()):
+                    if tmp_out is not output:
+                        tmp_out = tmp_in
+                    break
+        else:
+            # TODO: kernel doesn't return the changed status, so determine it
+            # here
+            changed = not (input == tmp_out).all()  # synchronize!
+            ii = 1
+            while changed:
+                tmp_in, tmp_out = tmp_out, tmp_in
+                tmp_out = erode_kernel(tmp_in, *tail_args, tmp_out)
+                changed = not (tmp_in == tmp_out).all()
+                ii += 1
+                if not changed and (not ii & 1):  # synchronize!
+                    # can exit early if nothing changed
+                    # (only do this after even number of tmp_in/out swaps)
+                    break
         output = tmp_out
     if temp_needed:
         _core.elementwise_copy(output, temp)
@@ -301,7 +297,7 @@ def _binary_erosion(input, structure, iterations, mask, output, border_value,
 
 def _prep_structure(structure, ndim):
     if structure is None:
-        structure = generate_binary_structure(ndim, 1)
+        structure = _util._permanent_default_binary_structure(ndim)
         return structure, structure.shape, True
     if isinstance(structure, int):
         structure = (structure,) * ndim

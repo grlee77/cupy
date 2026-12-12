@@ -1,11 +1,111 @@
 from __future__ import annotations
 
 import operator
+import threading
 import warnings
 from collections.abc import Iterable
 
 import cupy
+import numpy
 from cupy import AxisError
+
+_SMALL_FOOTPRINT_SYNC_LIMIT = 32768
+_MAX_PERMANENT_DEFAULT_RANK = 4
+# id(array) -> (any_nonzero, all_nonzero, host_bool_ndarray) for immutable
+# permanent default structures.
+_cached_footprint_host = {}
+# Per-device permanent (non-evicting) default connectivity-1 cross structures
+# for rank 1..4 (120 B/device total), safe for CUDA Graph capture & replay.
+_permanent_default_structures = {}
+_permanent_default_lock = threading.Lock()
+
+
+@cupy._util.memoize(for_each_device=True)
+def _get_cache_init_stream():
+    return cupy.cuda.Stream(non_blocking=True)
+
+
+def _is_stream_capturing():
+    runtime = cupy.cuda.runtime
+    if runtime.is_hip:
+        return False
+    stream = cupy.cuda.get_current_stream()
+    return stream.ptr not in (0, runtime.streamLegacy) and stream.is_capturing()
+
+
+def _make_binary_structure_host(rank, connectivity):
+    if connectivity < 1:
+        connectivity = 1
+    if rank < 1:
+        return numpy.asarray(True, dtype=bool)
+    output = numpy.fabs(numpy.indices([3] * rank) - 1)
+    output = numpy.add.reduce(output, 0)
+    return numpy.asarray(output <= connectivity, dtype=bool, order='C')
+
+
+def _permanent_default_binary_structure(rank):
+    """Return a permanent, non-evicting connectivity-1 cross structure.
+
+    For ``rank`` 1..4 (120 B/device total), caches one immutable structure per
+    device so repeated default morphology calls avoid H2D allocation and
+    synchronization (and remain safe for CUDA Graph capture after warmup).
+    """
+    if rank < 1 or rank > _MAX_PERMANENT_DEFAULT_RANK:
+        return cupy.asarray(_make_binary_structure_host(rank, 1))
+    device_id = cupy.cuda.runtime.getDevice()
+    key = (device_id, rank)
+    arr = _permanent_default_structures.get(key)
+    if arr is not None:
+        return arr
+    if _is_stream_capturing():
+        raise RuntimeError(
+            'Default morphology structure must be warmed up once outside '
+            'CUDA Graph capture before capturing.'
+        )
+    with _permanent_default_lock:
+        arr = _permanent_default_structures.get(key)
+        if arr is not None:
+            return arr
+        host = _make_binary_structure_host(rank, 1)
+        host.setflags(write=False)
+        any_nz = bool(host.any())
+        all_nz = bool(host.all()) if any_nz else False
+        with cupy.cuda.Device(device_id):
+            stream = _get_cache_init_stream()
+            with stream:
+                arr = cupy.asarray(host, dtype=bool, order='C')
+            stream.synchronize()
+        _cached_footprint_host[id(arr)] = (any_nz, all_nz, host)
+        _permanent_default_structures[key] = arr
+        return arr
+
+
+def _inspect_footprint(footprint):
+    """Inspect a footprint array for any/all-nonzero with minimal syncs.
+
+    Returns ``(any_nonzero, all_nonzero, host_bool)``. For small footprints
+    (``size <= _SMALL_FOOTPRINT_SYNC_LIMIT``) a single small D2H copy replaces
+    multiple reduction launches and enables host-side kernel specialization.
+    """
+    if isinstance(footprint, cupy.ndarray):
+        cached = _cached_footprint_host.get(id(footprint))
+        if cached is not None:
+            return cached
+        if footprint.size == 0:
+            return False, False, numpy.empty(footprint.shape, dtype=bool)
+        if footprint.size <= _SMALL_FOOTPRINT_SYNC_LIMIT:
+            host = cupy.asnumpy(footprint)
+            if host.dtype != bool:
+                host = host.astype(bool)
+            any_nz = bool(host.any())
+            all_nz = bool(host.all()) if any_nz else False
+            return any_nz, all_nz, host
+        nnz = int(cupy.count_nonzero(footprint))
+        return nnz > 0, nnz == footprint.size, None
+    host = numpy.asarray(footprint, dtype=bool)
+    any_nz = bool(host.any())
+    all_nz = bool(host.all()) if any_nz else False
+    return any_nz, all_nz, host
 
 
 def _is_integer_output(output, input):
