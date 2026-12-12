@@ -8,6 +8,7 @@ import numpy
 import cupy
 from cupy import _core
 
+from cupyx.scipy.ndimage import _binary_bitpack as _bitpack
 from cupyx.scipy.ndimage import _filters_core
 from cupyx.scipy.ndimage import _measurements
 from cupyx.scipy.ndimage import _util
@@ -251,6 +252,66 @@ def _binary_erosion(input, structure, iterations, mask, output, border_value,
                 center_is_true = _center_is_true(structure, origin)
             sparse = _filters_core._classify_sparse_footprint(
                 host_structure, offsets, skip_center=center_is_true)
+
+    if (
+        iterations >= 2
+        and num_axes == ndim
+        and all(o == 0 for o in origin)
+        and _bitpack._can_use_bitpack(input, output, 'constant', mask_arg=mask)
+    ):
+        bp_mask = _bitpack._structure_to_mask(
+            structure_shape,
+            all_weights_nonzero,
+            None if isinstance(structure, tuple) else host_structure,
+        )
+        if bp_mask is not None:
+            if center_is_true and not brute_force:
+                raise NotImplementedError(
+                    'only brute_force iteration has been implemented'
+                )
+            if cupy.shares_memory(output, input, 'MAY_SHARE_BOUNDS'):
+                raise ValueError('output and input may not overlap in memory')
+            if iterations <= 64:
+                _bitpack._run_bitpack_sequence(
+                    input,
+                    (bp_mask,) * iterations,
+                    output,
+                    'constant',
+                    border_value,
+                    invert,
+                )
+            else:
+                max_k = _bitpack._MAX_K_2D if ndim == 2 else _bitpack._MAX_K_3D
+                tmp_in = cupy.empty_like(input, dtype=output.dtype)
+                tmp_out = output
+                rem = iterations
+                n_chunks = (rem + max_k - 1) // max_k
+                if n_chunks % 2 == 0:
+                    tmp_in, tmp_out = tmp_out, tmp_in
+                cur_src = input
+                done = 0
+                while rem > 0:
+                    step_k = min(max_k, rem)
+                    _bitpack._launch_bitpack_batch(
+                        cur_src,
+                        tmp_out,
+                        (bp_mask,) * step_k,
+                        'constant',
+                        border_value,
+                        invert,
+                    )
+                    done += step_k
+                    rem -= step_k
+                    if rem > 0 and done >= 64 and (cur_src == tmp_out).all():
+                        if tmp_out is not output:
+                            _core.elementwise_copy(tmp_out, output)
+                        break
+                    cur_src = tmp_out
+                    tmp_in, tmp_out = tmp_out, tmp_in
+            if temp_needed:
+                _core.elementwise_copy(output, temp)
+                output = temp
+            return output
 
     if sparse is not None:
         sparse_key, sparse_args = sparse
